@@ -9,7 +9,8 @@ Serviço Docker com ciclo de vida próprio. O PIA Server grava no Discord e arqu
 3. Defina `PIA_SERVER_URL` (HTTPS se estiver fora da rede Docker privada), `PIA_PODCAST_TOKEN_FILE` e `PIA_PODCAST_CONFIG_FILE` (caminhos absolutos) e execute:
 
    ```sh
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d --no-build
    ```
 
 Formato do JSON de configuração do worker, com valores ilustrativos:
@@ -56,3 +57,14 @@ Use a configuração real de campanhas e nomes de participantes do Podcast Autom
 - Acompanhe a sessão em **Gravações** na conta web ou no canal de avisos do bot. Use **Renomear sessão** na conta proprietária. O título informado antes da publicação é usado quando o worker inicia essa etapa. Edições posteriores atualizam o nome exibido no painel, no Discord e nos metadados do Drive.
 - A fila inclui gravações já arquivadas das contas autorizadas. Ative somente as contas cujo acervo deve ser processado. O fluxo mantém o ZIP original no Drive e ignora gravações abaixo da duração mínima configurada.
 - Mantenha uma instância do PIA Server por volume de gravações e um contêiner do worker com volume persistente. Falhas entram em nova tentativa após cinco minutos e preservam o trabalho intermediário. Consulte o log do serviço para o código de falha.
+
+
+## Imagens do GitHub
+
+Um push em `main` executa os testes e publica para Linux amd64 e arm64 em
+`ghcr.io/oouo-diogo-perdigao/pia-podcast:main`. A retenção mantém a publicação
+mais recente de cada um dos últimos cinco dias com publicação, pelo horário
+de São Paulo. Tags externas ao pipeline e manifestos auxiliares do Docker são
+preservados. O GitHub Actions precisa de acesso administrativo ao pacote para
+remover versões antigas. Para compilar a partir do código local, use
+`docker compose up -d --build`.
