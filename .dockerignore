@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!worker.py
+!requirements.txt
+!podcast_automation/
+!podcast_automation/*.py

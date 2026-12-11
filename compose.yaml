@@ -1,0 +1,22 @@
+services:
+  pia-podcast:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PIA_SERVER_URL: ${PIA_SERVER_URL:?Informe a URL do pia-server}
+    secrets:
+      - podcast_token
+      - podcast_config
+    volumes:
+      - podcast-work:/data
+    security_opt:
+      - no-new-privileges:true
+secrets:
+  podcast_token:
+    file: ${PIA_PODCAST_TOKEN_FILE:?Informe o arquivo do token}
+  podcast_config:
+    file: ${PIA_PODCAST_CONFIG_FILE:?Informe o arquivo da configuração}
+volumes:
+  podcast-work:
