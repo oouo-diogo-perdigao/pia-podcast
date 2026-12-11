@@ -1,5 +1,6 @@
 services:
   pia-podcast:
+    image: ${PIA_PODCAST_IMAGE:-ghcr.io/oouo-diogo-perdigao/pia-podcast:main}
     build:
       context: .
       dockerfile: Dockerfile
