@@ -1,8 +1,9 @@
 name: Container
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+    branches: [main, develop]
 
 concurrency:
   group: pia-container-${{ github.ref }}
@@ -12,7 +13,55 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Arquivos alterados
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    outputs:
+      container: ${{ steps.scope.outputs.container }}
+    steps:
+      - uses: actions/github-script@v8
+        id: scope
+        with:
+          script: |
+            core.setOutput('container', true);
+
+            const pr = context.payload.pull_request;
+            if (pr?.base.ref === 'main' || (!pr && context.ref !== 'refs/heads/develop')) return;
+
+            let files;
+            try {
+              if (pr) {
+                const params = {...context.repo, pull_number: pr.number};
+                const {data: current} = await github.rest.pulls.get(params);
+                if (current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha ||
+                    current.changed_files >= 3000) return;
+                files = await github.paginate(github.rest.pulls.listFiles, {...params, per_page: 100});
+                if (files.length !== current.changed_files) return;
+              } else {
+                if (context.payload.forced || /^0+$/.test(context.payload.before ?? '')) return;
+                const {data: comparison} = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo, basehead: `${context.payload.before}...${context.sha}`,
+                  per_page: 1,
+                });
+                if (!comparison.files || comparison.files.length >= 300) return;
+                files = comparison.files;
+              }
+            } catch (error) {
+              core.warning(`Executando a CI completa: a lista de arquivos não pôde ser verificada (HTTP ${error.status ?? 'indefinido'}).`);
+              return;
+            }
+
+            const paths = files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean));
+            const documentation = path => /(^|\/)AGENTS\.md$/i.test(path)
+              || /^(?:docs\/.*|[^\/]+)\.(?:md|rst)$/i.test(path);
+            core.setOutput('container', paths.some(path => !documentation(path)));
+
   container:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.container != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -28,13 +77,13 @@ jobs:
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Identificar publicação
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: publication
         run: |
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
@@ -45,18 +94,18 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=main,enable=${{ github.event_name == 'push' }}
-            type=raw,value=${{ steps.publication.outputs.tag }},enable=${{ github.event_name == 'push' }}
+            type=raw,value=main,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ steps.publication.outputs.tag }},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: docker/build-push-action@v6
         id: image
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
       - name: Aplicar retenção das imagens de main
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISHED_DIGEST: ${{ steps.image.outputs.digest }}
