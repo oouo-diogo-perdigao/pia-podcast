@@ -1,0 +1,17 @@
+{{- $files := dict -}}
+{{- range $name := list "audio_windows.py" "diagnostic_runner.py" "inference.py" "reader.css" "reader.js" "report.py" "resumable.py" "service.py" -}}
+{{- $_ := set $files $name (required $name ($.Files.Get $name)) -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-code
+data: {{ $files | toJson }}
+---
+{{- $spec := required "deploymentSpec is required" .Values.deploymentSpec | deepCopy }}
+{{- $_ := set $spec.template.metadata.annotations "pia-code" ($files | toJson | sha256sum) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec: {{ $spec | toJson }}
