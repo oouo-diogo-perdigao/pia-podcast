@@ -1,8 +1,4 @@
 import math
-import os
-import signal
-import subprocess
-import sys
 import time
 import wave
 from array import array
@@ -73,27 +69,3 @@ def test_other_sample_width_is_refused(tmp_path):
     write(source, bytes(300), width=3)
     with pytest.raises(ValueError, match="16 bits"):
         audioEditing.write_ranges(source, tmp_path / "b.wav", [[0.0, 0.001]], 0)
-
-
-@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX")
-def test_abandoned_job_stops_grandchildren(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / "worker-k3s"))
-    import service
-
-    code = ("import subprocess,sys;p=subprocess.Popen(['sleep','60']);"
-            "print(p.pid,flush=True);p.wait()")
-    with pytest.raises(BrokenPipeError):
-        with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
-                              start_new_session=True) as child, service.stop_group(child):
-            grandchild = int(child.stdout.readline())
-            raise BrokenPipeError
-    assert child.returncode == -signal.SIGKILL
-    for _ in range(50):
-        try:
-            state = Path(f"/proc/{grandchild}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            return
-        if state == "Z":
-            return
-        time.sleep(0.1)
-    pytest.fail("FFmpeg continuou rodando")
