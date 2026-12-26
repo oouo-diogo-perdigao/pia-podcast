@@ -1,5 +1,6 @@
 """Report the underlying feed error before the RSS updater turns it into text."""
 from pathlib import Path
+import re
 import traceback
 
 nested = None
@@ -48,6 +49,13 @@ def explain(exc, event, detail):
     elif exc:
         detail = diagnostic(exc,detail)
     detail["workerCode"] = event.get("code")
+    # The STT client turns HTTP failures into text; restore the status for the UI.
+    if "status_code" not in detail:
+        http = re.search(r"transcrição retornou http ([45]\d\d)\b", msg)
+        if http:
+            detail["status_code"] = int(http[1])
+        elif re.search(r"o limite configurado é \S+ mib por requisição", msg):
+            detail["status_code"] = 413
     for fragment, key in [
         ("resumo da sessão está incompleto","summary"),
         ("numeração da sessão","number"),
