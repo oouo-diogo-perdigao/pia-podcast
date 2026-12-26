@@ -11,7 +11,7 @@ from werkzeug.wrappers import Request, Response
 from werkzeug.serving import make_server, WSGIRequestHandler
 from audio_windows import transcribe_upload
 
-LIMIT = 256 * 1024 * 1024
+LIMIT = 1024 * 1024 * 1024
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
 
