@@ -1,12 +1,10 @@
 """One CPU slot per environment. The PIA server owns queue and poll transitions."""
 
-import contextlib
 import hashlib
 import hmac
 import json
 import os
 import shutil
-import signal
 import ssl
 import subprocess
 import sys
@@ -81,17 +79,6 @@ def ingest(reader, size):
     return payload, state
 
 
-@contextlib.contextmanager
-def stop_group(child):
-    """When the client gives up, FFmpeg must not keep running without its parent."""
-    try:
-        yield
-    except BaseException:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        raise
-
-
 def execute(payload, state, send):
     import datetime
     phase = "starting"
@@ -112,8 +99,7 @@ def execute(payload, state, send):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    ) as child, stop_group(child):
+    ) as child:
         child.stdin.write(json.dumps(payload).encode())
         child.stdin.close()
         result = None
