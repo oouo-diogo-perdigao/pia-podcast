@@ -1,10 +1,16 @@
 import sys, json, traceback, os, re
 from pathlib import Path
 import importlib.util
-spec = importlib.util.spec_from_file_location("podcast_automation.resumable",Path(__file__).with_name("resumable.py"))
-server_worker = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = server_worker
-spec.loader.exec_module(server_worker)
+def load(name):
+    """Load a chart file in place of the module that ships in the base image."""
+    spec = importlib.util.spec_from_file_location("podcast_automation."+name,Path(__file__).with_name(name+".py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+load("audioEditing")  # Before resumable, which imports audioManager.
+server_worker = load("resumable")
 import report
 
 class Diagnostics:

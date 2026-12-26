@@ -4,7 +4,14 @@ import json
 import math
 import re
 import subprocess
+import sys
+import wave
+from array import array
 from pathlib import Path
+
+from . import ui_events
+
+BLOCK_FRAMES = 1 << 20
 
 
 def retained_ranges(duration, silences, keep):
@@ -32,6 +39,66 @@ def map_time(timestamp, ranges):
             return elapsed + timestamp - start
         elapsed += end - start
     return elapsed
+
+
+def ramp(block, channels, size, fade_in):
+    """Aplica um fade linear nas primeiras ou nas últimas `size` amostras do bloco."""
+    samples = array("h", block)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    total = len(samples) // channels
+    for i in range(size):
+        frame = i if fade_in else total - size + i
+        gain = (i if fade_in else size - i) / size
+        for c in range(frame * channels, (frame + 1) * channels):
+            samples[c] = round(samples[c] * gain)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+def write_ranges(source, output, ranges, fade):
+    """Copia os trechos em uma única passada; o custo não cresce com o número de pausas."""
+    label = "Editando pausas"
+    duration = sum(b - a for a, b in ranges)
+    with wave.open(str(source), "rb") as src:
+        # Conferido antes de criar a saída.
+        if src.getsampwidth() != 2:
+            raise ValueError("Áudio: a edição de pausas exige PCM de 16 bits.")
+    with wave.open(str(source), "rb") as src, wave.open(str(output), "wb") as out:
+        rate, channels, frames = src.getframerate(), src.getnchannels(), src.getnframes()
+        out.setparams((channels, 2, rate, 0, "NONE", ""))
+        written, reported = 0, 0
+        ui_events.emit(
+            "progress", state="processing", label=label, processed=0, duration=duration, percent=0
+        )
+        for a, b in ranges:
+            start, end = min(frames, round(a * rate)), min(frames, round(b * rate))
+            edge = min(round(fade * rate), (end - start) // 2)
+            src.setpos(start)
+            # As pontas com fade são lidas à parte; o miolo é copiado sem alteração.
+            for count, fade_in in ((edge, True), (end - start - 2 * edge, None), (edge, False)):
+                while count > 0:
+                    size = count if fade_in is not None else min(count, BLOCK_FRAMES)
+                    block = src.readframes(size)
+                    if len(block) != size * channels * 2:
+                        raise ValueError("Áudio: arquivo de mixagem incompleto.")
+                    if fade_in is not None:
+                        block = ramp(block, channels, size, fade_in)
+                    out.writeframesraw(block)
+                    count -= size
+                    written += size
+            if written - reported >= rate * 60:
+                reported = written
+                processed = min(written / rate, duration)
+                ui_events.emit(
+                    "progress",
+                    state="processing",
+                    label=label,
+                    processed=processed,
+                    duration=duration,
+                    percent=100 * processed / duration,
+                )
 
 
 def edit_pauses(source, duration, config, run_ffmpeg):
@@ -91,41 +158,8 @@ def edit_pauses(source, duration, config, run_ffmpeg):
     ranges = retained_ranges(duration, silences, keep)
     if ranges == identity:
         return source, ranges
-    # Processa PCM antes da única codificação MP3 final; fades ficam dentro das pausas.
     output = Path(source).with_suffix(".edited.wav")
-    script = Path(source).with_suffix(".filters.txt")
-    lines = []
-    labels = "".join(f"[part{i}]" for i in range(len(ranges)))
-    lines.append(f"[0:a]asplit={len(ranges)}{labels}")
-    for i, (a, b) in enumerate(ranges):
-        edge = min(fade, (b - a) / 2)
-        lines.append(
-            f"[part{i}]atrim=start={a}:end={b},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:d={edge},afade=t=out:st={b - a - edge}:d={edge}[out{i}]"
-        )
-    lines.append(
-        "".join(f"[out{i}]" for i in range(len(ranges)))
-        + f"concat=n={len(ranges)}:v=0:a=1[edited]"
-    )
-    script.write_text(";\n".join(lines), encoding="utf-8")
-    try:
-        run_ffmpeg(
-            [
-                "-i",
-                str(source),
-                "-/filter_complex",
-                str(script),
-                "-map",
-                "[edited]",
-                "-c:a",
-                "pcm_s16le",
-                str(output),
-            ],
-            "Editando pausas",
-            duracao=sum(b - a for a, b in ranges),
-        )
-    finally:
-        script.unlink(missing_ok=True)
+    write_ranges(source, output, ranges, fade)
     return str(output), ranges
 
 
