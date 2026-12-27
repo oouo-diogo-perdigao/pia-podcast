@@ -236,6 +236,64 @@ def validate_account_payload(account: Any) -> tuple[dict[str, Any], dict[str, An
     return config, storage
 
 
+def _has_audio(storage, rss_key: str) -> bool:
+    for item in storage.list_objects(rss_key.rsplit("/", 1)[0] + "/"):
+        key = item.get("Key", "") if isinstance(item, dict) else item
+        if str(key).lower().endswith((".mp3", ".m4a")):
+            return True
+    return False
+
+
+class _SessionAudio(audio_manager_mod.AudioManager):
+    """Uma mesa nova, sem nenhum áudio publicado, começa em S01E01."""
+
+    def obter_temporada_episodio_storage(self):
+        try:
+            return super().obter_temporada_episodio_storage()
+        except RuntimeError:
+            if not self.rss or _has_audio(self.object_storage_manager, self.rss):
+                raise
+            return 1, 1
+
+
+def _tables_by_narrator(campaigns: dict[str, dict]) -> dict[str, list[dict]]:
+    """Agrupa as mesas. A partir da segunda, o servidor envia o narrador no campo narrator."""
+    grouped: dict[str, list[dict]] = {}
+    for key, table in campaigns.items():
+        grouped.setdefault(str(table.get("narrator") or key), []).append(table)
+    return grouped
+
+
+def _build_audio_for_table(build: Callable[[dict], Any], campaigns: dict[str, dict], campaign_key: str):
+    """Devolve o áudio e as mesas entre as quais falta escolher (vazio quando não há dúvida)."""
+    grouped = _tables_by_narrator(campaigns)
+    if all(len(tables) == 1 for tables in grouped.values()):
+        return build(campaigns), []
+
+    # Para descobrir quem narra, os jogadores de todas as mesas do narrador contam.
+    audio = build(
+        {
+            narrator: {
+                **tables[0],
+                "players": {
+                    player: character
+                    for table in reversed(tables)
+                    for player, character in (table.get("players") or {}).items()
+                },
+            }
+            for narrator, tables in grouped.items()
+        }
+    )
+    tables = grouped[audio.narrador]
+    if len(tables) == 1:
+        return audio, []
+    chosen = next((t for t in tables if str(t["rss_key"]).strip() == campaign_key), None)
+    if chosen is None:
+        return audio, tables
+    # Só o narrador já identificado fica na configuração, para a dedução não mudar.
+    return build({audio.narrador: {**chosen, "players": chosen.get("players") or {}}}), []
+
+
 @contextlib.contextmanager
 def scoped_podcast_config(config: dict[str, Any], work_dir: Path):
     """Isola get_config() e output_formats() para a conta em execucao sem tocar no perfil local."""
@@ -779,14 +837,18 @@ def prepare_session(
             **recording_metadata,
         }
 
-        build_audio = audio_factory or audio_manager_mod.AudioManager
-        audio = build_audio(
-            archive.name,
-            str(extracted_dir),
-            config["nomes_reais"],
+        build_audio = audio_factory or _SessionAudio
+        audio, pending_tables = _build_audio_for_table(
+            lambda campaigns: build_audio(
+                archive.name,
+                str(extracted_dir),
+                config["nomes_reais"],
+                campaigns,
+                storage,
+                **({"recording_metadata": merged_metadata} if merged_metadata else {}),
+            ),
             config["campaign_details"],
-            storage,
-            **({"recording_metadata": merged_metadata} if merged_metadata else {}),
+            str(recording_metadata.get("campaignKey") or "").strip(),
         )
 
         get_duration = duration_fn or audio_manager_mod.AudioManager.obter_duracao_audio
@@ -811,6 +873,22 @@ def prepare_session(
                 "initialTitle": str(merged_metadata.get("sessionTitle") or "").strip(),
                 "suggestions": [],
                 "summary": {"quick": "", "full": ""},
+                "checkpoints": state["checkpoints"],
+            }
+
+        if pending_tables:
+            # A numeração, os personagens, o resumo e as sugestões dependem da mesa.
+            return {
+                "recordingId": recording_id,
+                "artifactId": None,
+                "statePath": str(state_path),
+                "status": "needs_campaign",
+                "skipped": False,
+                "narrator": audio.narrador,
+                "campaigns": [
+                    {"key": str(table["rss_key"]).strip(), "name": str(table["Campanha"]).strip()}
+                    for table in pending_tables
+                ],
                 "checkpoints": state["checkpoints"],
             }
 
@@ -992,7 +1070,12 @@ class _PublicationFeed(audio_manager_mod.AudioManager):
                     if all(number):
                         latest = max(latest, number)
             season, episode = latest
-            self._storage_next = (season, episode + 1) if season else latest
+            if season:
+                self._storage_next = (season, episode + 1)
+            else:
+                # Sem nenhum áudio na pasta, este é o primeiro episódio da mesa.
+                has_audio = _has_audio(self.object_storage_manager, self.rss)
+                self._storage_next = latest if has_audio else (1, 1)
         return self._storage_next
 
     def next_number(self, starts_season):
