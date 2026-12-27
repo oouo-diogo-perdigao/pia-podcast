@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -162,6 +163,7 @@ def test_compose_writes_the_same_files(work):
                                      "Narrador: Caio\nPersonagens: Nox\nJogadores: Roque\nOuvintes: Nao informados\n")
     assert result["text"].endswith("\n\nCaio: Boa noite.\nRoque: Eu abro a porta. Com cuidado.\n")
     assert "Ruído" not in result["text"]
+    assert "vector" not in (work / "speakers.json").read_text(encoding="utf-8")
     srt = (work / "files/sessao.srt").read_text(encoding="utf-8")
     assert srt.startswith("1\n00:00:00,000 --> 00:00:02,000\nBoa noite.\n\n2\n")
     assert (work / "files/sessao.vtt").read_text(encoding="utf-8").startswith("WEBVTT\n\n")
@@ -170,6 +172,18 @@ def test_compose_writes_the_same_files(work):
     for wrong in (["Caio"], ["Caio", "Roque: x", None], [None] * 3):
         with pytest.raises(ValueError):
             compose(work, wrong)
+
+
+def test_unfinished_sessions_lose_their_voice_data(tmp_path):
+    speaker = {"seconds": 2, "vector": [1, 0], "clips": [{"start": 1, "end": 2, "text": "Oi", "audio": "bXAz"}]}
+    for name in ("old", "new"):
+        (tmp_path / name / "legacy").mkdir(parents=True)
+        legacy.save(tmp_path / name / "legacy/speakers.json", {"duration": 5, "speakers": [speaker]})
+    os.utime(tmp_path / "old/legacy/speakers.json", (0, 0))
+    legacy.forget_old(tmp_path)
+    read = lambda name: voices.load_json(tmp_path / name / "legacy/speakers.json")["speakers"]
+    assert read("new") == [speaker]
+    assert read("old") == [{"seconds": 2, "clips": [{"start": 1, "end": 2, "text": "Oi"}]}]
 
 
 def test_release_only_replaces_its_own_files(work):

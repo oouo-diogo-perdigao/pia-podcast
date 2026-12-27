@@ -138,6 +138,22 @@ def clip(source, start, end):
     return base64.b64encode(data).decode()
 
 
+def forget(path):
+    """Drop voice vectors and audio excerpts. They only serve to identify the voices."""
+    data = voices.load_json(path)
+    speakers = [{"seconds": s["seconds"], "clips": [{k: v for k, v in c.items() if k != "audio"} for c in s["clips"]]}
+                for s in data["speakers"]]
+    if speakers != data["speakers"]:
+        save(path, {**data, "speakers": speakers})
+
+
+def forget_old(root, days=30):
+    """Sessions that nobody finished also lose their voice data."""
+    for path in root.glob("*/legacy/speakers.json"):
+        if path.stat().st_mtime < time.time() - days * 86400:
+            forget(path)
+
+
 def separate(payload, work, storage, emit, now=time.monotonic):
     limit = now() + max(60, min(3600, float(payload.get("budget") or 600)))
     known = [p for p in payload.get("people") or [] if p.get("name") and p.get("vector")]
@@ -215,8 +231,7 @@ def compose(payload, work, storage, worker, emit):
     if not isinstance(names, list) or len(names) != len(data["speakers"]) or \
             any(n is not None and (not isinstance(n, str) or not n.strip() or ":" in n) for n in names) or not any(names):
         raise ValueError("nomes inválidos")
-    # The voices are already identified, so their vectors do not stay on disk.
-    save(work / "speakers.json", {**data, "speakers": [{k: v for k, v in s.items() if k != "vector"} for s in data["speakers"]]})
+    forget(work / "speakers.json")
     emit({"event": "progress", "step": "files", "percent": 0})
     whisper = worker.whisper_mod.TranscritorWhisper({}, {})
     segment = worker.whisper_mod.SegmentoFala
@@ -280,6 +295,7 @@ def run(payload, worker, emit):
     storage = worker.AccountObjectStorage(account_storage, brand=str(config["publication"].get("brand") or "PIA"))
     work = Path(payload["workDir"])
     work.mkdir(parents=True, exist_ok=True)
+    forget_old(work.parents[1])
     with worker.scoped_podcast_config(config, work):
         if payload["action"] == "separate":
             return separate(payload, work, storage, emit)
