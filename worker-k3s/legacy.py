@@ -215,6 +215,8 @@ def compose(payload, work, storage, worker, emit):
     if not isinstance(names, list) or len(names) != len(data["speakers"]) or \
             any(n is not None and (not isinstance(n, str) or not n.strip() or ":" in n) for n in names) or not any(names):
         raise ValueError("nomes inválidos")
+    # The voices are already identified, so their vectors do not stay on disk.
+    save(work / "speakers.json", {**data, "speakers": [{k: v for k, v in s.items() if k != "vector"} for s in data["speakers"]]})
     emit({"event": "progress", "step": "files", "percent": 0})
     whisper = worker.whisper_mod.TranscritorWhisper({}, {})
     segment = worker.whisper_mod.SegmentoFala
