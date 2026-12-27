@@ -22,7 +22,7 @@ POWERSET = np.array(
 )
 MIN_VOICE = 0.8  # Seconds of clean speech needed for a voice vector.
 SOLID_VOICE = 2.0  # Only these vectors decide the groups. Shorter ones join the closest group.
-THRESHOLD = 0.5  # Cosine similarity below which two groups are different people.
+THRESHOLD = 0.45  # Cosine similarity below which two groups are different people.
 MIN_SPEAKER = 20.0  # Seconds. Smaller groups are laughter, noise and leftovers.
 SUGGEST, MARGIN = 0.5, 0.08
 

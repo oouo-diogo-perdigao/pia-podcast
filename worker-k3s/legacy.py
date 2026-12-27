@@ -31,12 +31,12 @@ RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 SOURCES = {
     "segmentation.onnx": (
         RELEASE + "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
-        "SEGMENTATION_SHA256",
+        "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
         "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
     ),
     "voice.onnx": (
         RELEASE + "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
-        "VOICE_SHA256",
+        "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",
         None,
     ),
 }
