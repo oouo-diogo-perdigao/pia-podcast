@@ -923,6 +923,10 @@ def publish_session(
                 publication_links["MP3"] = url
             elif key == "roteiro_path":
                 publication_links["Transcrição TXT"] = url
+            elif key == "srt_path":
+                publication_links["SRT"] = url
+            elif key == "vtt_path":
+                publication_links["VTT"] = url
 
         state["publicationLinks"] = publication_links
         _add_checkpoint(state, state_path, "uploaded", emit, "publish")
