@@ -124,7 +124,7 @@ def execute(payload, state, send):
         if rc or not result:
             raise RuntimeError("worker failed")
     saved = json.loads(state.read_bytes())
-    if payload["action"] == "prepare" and not result["result"].get("skipped"):
+    if payload["action"] == "prepare" and result["result"].get("status") == "prepared":
         for kind in ("audio_path", "roteiro_path"):
             file = Path(saved["artifacts"][kind]).resolve()
             if not file.is_relative_to(state.parent.resolve()) or not file.is_file():
