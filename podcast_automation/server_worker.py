@@ -637,7 +637,7 @@ def prepare_session(
             **recording_metadata,
         }
 
-        build_audio = audio_factory or audio_manager_mod.AudioManager
+        build_audio = audio_factory or _SessionAudio
         audio = build_audio(
             archive.name,
             str(extracted_dir),
@@ -805,6 +805,26 @@ def prepare_session(
             "summary": state["summary"],
             "checkpoints": state["checkpoints"],
         }
+
+
+def _has_audio(storage, rss_key: str) -> bool:
+    for item in storage.list_objects(rss_key.rsplit("/", 1)[0] + "/"):
+        key = item.get("Key", "") if isinstance(item, dict) else item
+        if str(key).lower().endswith((".mp3", ".m4a")):
+            return True
+    return False
+
+
+class _SessionAudio(audio_manager_mod.AudioManager):
+    """Uma mesa nova, sem nenhum áudio publicado, começa em S01E01."""
+
+    def obter_temporada_episodio_storage(self):
+        try:
+            return super().obter_temporada_episodio_storage()
+        except RuntimeError:
+            if not self.rss or _has_audio(self.object_storage_manager, self.rss):
+                raise
+            return 1, 1
 
 
 def publish_session(
