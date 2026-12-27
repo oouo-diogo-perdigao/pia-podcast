@@ -1143,6 +1143,10 @@ def publish_session(
                     publication_links["MP3"] = url
                 elif key == "roteiro_path":
                     publication_links["Transcrição TXT"] = url
+                elif key == "srt_path":
+                    publication_links["SRT"] = url
+                elif key == "vtt_path":
+                    publication_links["VTT"] = url
                 elif key == "resumo_json_path":
                     publication_links["Resumo"] = url
 
