@@ -12,6 +12,11 @@ from xml.sax.saxutils import escape as escape_xml
 
 from .storage import ObjectStorage
 
+CAMPAIGN_PREFIX = re.compile(
+    r"^(?!S\d+E\d+\b).+? - (?=S\d+E\d+(?:\s*[-–—:]|$))",
+    re.IGNORECASE,
+)
+
 
 class RssTranscriptionUpdater:
     """
@@ -437,6 +442,13 @@ class RssTranscriptionUpdater:
                 tzinfo=timezone.utc,
             )
 
+        # Arquivos publicados pelo servidor chamam "Campanha - S01E02 - Nome".
+        # A campanha já é o canal, então o título começa no código.
+        prefix = without_ext[: match.start(4)] if match else ""
+        short_title = CAMPAIGN_PREFIX.sub("", title)
+        subtitle = without_ext if short_title == title else prefix + short_title
+        title = short_title
+
         # --------------------------------------------------------
         # resumo.json correspondente
         # --------------------------------------------------------
@@ -491,8 +503,6 @@ class RssTranscriptionUpdater:
                 flags=re.IGNORECASE,
             )
         )
-
-        subtitle = without_ext
 
         podcast_link = details.get("link") or ""
 
