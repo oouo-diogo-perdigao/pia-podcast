@@ -4,6 +4,18 @@ import re
 import traceback
 
 nested = None
+# Same rule as podcast_automation/rssTranscriptionUpdate.py. The base image ships an older copy.
+CAMPAIGN_PREFIX = re.compile(r"^(?!S\d+E\d+\b).+? - (?=S\d+E\d+(?:\s*[-–—:]|$))", re.I)
+
+def without_campaign(episode):
+    """The channel already names the campaign, so the episode title starts at its code."""
+    title = episode["title"]
+    short = CAMPAIGN_PREFIX.sub("", title)
+    if short != title:
+        itunes = episode["itunes"]
+        itunes["subtitle"] = itunes["subtitle"].removesuffix(title) + short
+        episode["title"] = itunes["title"] = short
+    return episode
 
 def install():
     from podcast_automation import rssTranscriptionUpdate as rss, transcripts_page
@@ -18,6 +30,8 @@ def install():
             nested = diagnostic(exc, {})
             raise
     rss.RssTranscriptionUpdater.rebuild_podcast_feed = checked
+    build = rss.RssTranscriptionUpdater.build_episode
+    rss.RssTranscriptionUpdater.build_episode = lambda *args, **kwargs: without_campaign(build(*args, **kwargs))
 
 def diagnostic(exc, detail):
     detail["exception"] = type(exc).__name__
