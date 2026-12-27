@@ -58,3 +58,10 @@ def test_transcription_failure_status():
         detail = explain(RuntimeError(message), event, {})
         assert detail.get("status_code") == status
         assert "faixa.flac" not in str(detail)
+
+
+def test_publication_links_cover_every_upload():
+    source = (ROOT / "resumable.py").read_text(encoding="utf8")
+    for key, label in [("audio_path", "MP3"), ("srt_path", "SRT"), ("vtt_path", "VTT"),
+                       ("roteiro_path", "Transcrição TXT"), ("resumo_json_path", "Resumo")]:
+        assert re.search(rf'if key == "{key}":\s+publication_links\["{label}"\] = url', source)

@@ -345,6 +345,8 @@ def test_publish_applies_winner_title_rebuilds_feed_matches_notification_text_an
     assert f"eldoria/Crônicas de Eldoria - S02E07 - {winner}.mp3" in uploaded_keys
     assert f"eldoria/Crônicas de Eldoria - S02E07 - {winner}.txt" in uploaded_keys
     assert f"eldoria/Crônicas de Eldoria - S02E07 - {winner}.resumo.json" in uploaded_keys
+    for label, ext in (("MP3", "mp3"), ("SRT", "srt"), ("VTT", "vtt"), ("Transcrição TXT", "txt")):
+        assert pub["links"][label].endswith(f" - {winner}.{ext}")
 
     # Verifica que resumo.json e roteiro.txt receberam o titulo vencedor.
     state = json.loads(Path(prep["statePath"]).read_text(encoding="utf-8"))
