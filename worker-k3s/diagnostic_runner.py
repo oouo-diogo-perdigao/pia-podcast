@@ -43,5 +43,9 @@ if __name__=="__main__":
         args = ["-filter_threads", threads, "-filter_complex_threads", threads, *args]
         return original(self, ["-filter_complex_script" if x=="-/filter_complex" else x for x in args], *a, **kw)
     AudioManager.ffmpeg = compatible
-    sys.exit(server_worker.run_cli(stdout=Diagnostics()))
+    # Only old sessions need the voice libraries.
+    def legacy(payload, emit):
+        import legacy
+        return legacy.run(payload, server_worker, emit)
+    sys.exit(server_worker.run_cli(stdout=Diagnostics(), extra=dict.fromkeys(("separate", "compose", "release"), legacy)))
 

@@ -1311,7 +1311,7 @@ def publish_session(
         }
 
 
-def run_cli(stdin=None, stdout=None, stderr=None) -> int:
+def run_cli(stdin=None, stdout=None, stderr=None, extra=None) -> int:
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
     err_stream = stderr or sys.stderr
@@ -1343,6 +1343,8 @@ def run_cli(stdin=None, stdout=None, stderr=None) -> int:
                 result = prepare_session(payload, emit=emit)
             elif action == "publish":
                 result = publish_session(payload, emit=emit)
+            elif action in (extra or {}):
+                result = extra[action](payload, emit)
             else:
                 raise WorkerError(
                     "invalid_input",

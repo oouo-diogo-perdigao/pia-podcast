@@ -18,6 +18,7 @@ ROOT = Path("/data/jobs")
 KEYS = Path("/run/podcast")
 MAX_ARCHIVE = 8 * 1024**3
 MAX_META = 2 * 1024**2
+LEGACY = ("separate", "compose", "release")
 SLOT = threading.Lock()
 
 
@@ -74,6 +75,10 @@ def ingest(reader, size):
         ):
             raise ValueError("different title")
         payload["statePath"] = str(state)
+    elif payload["action"] in LEGACY and not remaining:
+        work = job / "legacy"
+        work.mkdir(parents=True, exist_ok=True)
+        payload["workDir"] = str(work)
     else:
         raise ValueError("invalid action")
     return payload, state
@@ -123,6 +128,8 @@ def execute(payload, state, send):
             send({"event":"error","diagnostic":{"exception":"ChildProcessError","returncode":rc}})
         if rc or not result:
             raise RuntimeError("worker failed")
+    if payload["action"] in LEGACY:
+        return send(result)
     saved = json.loads(state.read_bytes())
     if payload["action"] == "prepare" and result["result"].get("status") == "prepared":
         for kind in ("audio_path", "roteiro_path"):
