@@ -68,6 +68,8 @@ def explain(exc, event, detail):
         ("campanha incompleta","campaign"),
         ("a campanha não foi atualizada","skippedFeed"),
         ("falha ao atualizar rss","feed"),
+        ("arquivo já existente","existing"),
+        ("modelo de voz","voiceModel"),
     ]:
         if fragment in msg:
             detail["issue"] = key
