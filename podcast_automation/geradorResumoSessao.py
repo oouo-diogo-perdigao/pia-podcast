@@ -306,9 +306,10 @@ class GeradorResumoSessao:
             fim += len(self.FIM_CABECALHO)
             roteiro = (roteiro[:inicio] + roteiro[fim:]).strip()
 
+        campanha = item.get("campanha") or item.get("Campanha") or self.campanha
         cabecalho = (
             f"{self.INICIO_CABECALHO}\n"
-            f"Campanha: {item['campanha']}\n\n"
+            f"Campanha: {campanha}\n\n"
             f"Nome da Sessão: {item['nome_sessao']}\n\n"
             f"Narrador: {self.narrador}\n"
             f"Personagens: {self.personagens}\n"
