@@ -30,8 +30,28 @@ from . import (
 from .audioEditing import edit_pauses, map_time, save_timeline
 from .audioManager import AudioManager
 from .geradorResumoSessao import GeradorResumoSessao
-from .stt_recovery import find_repetition
-from .transcription import repair_point_segments
+def _find_repetition(rows: list[dict[str, Any]]) -> Any:
+    try:
+        from .stt_recovery import find_repetition
+    except ImportError:
+        try:
+            from stt_recovery import find_repetition
+        except ImportError:
+            return None
+    return find_repetition(rows)
+
+
+def _repair_point_segments(
+    rows: list[dict[str, Any]], max_end: float
+) -> tuple[list[dict[str, Any]], Any]:
+    try:
+        from .transcription import repair_point_segments
+    except ImportError:
+        try:
+            from transcription import repair_point_segments
+        except ImportError:
+            return rows, None
+    return repair_point_segments(rows, max_end)
 from .transcritorWhisper import SegmentoFala, TranscritorWhisper
 from .ui_events import STAGES
 
@@ -230,10 +250,34 @@ def scoped_travelrpg_config(config: dict[str, Any], work_dir: Path):
         transcription_mod.CHECKPOINT_ROOT = work_dir / "cache/transcription-responses"
     if has_cache_dir:
         feed_cache_mod.BASE_DIR = work_dir
+
+    if hasattr(settings_mod, "account_config"):
+        try:
+            with settings_mod.account_config(config):
+                yield
+        finally:
+            if has_checkpoint:
+                transcription_mod.CHECKPOINT_ROOT = checkpoint_root
+            if has_cache_dir:
+                feed_cache_mod.BASE_DIR = cache_root
+        return
+
+    from . import audioManager as audio_manager_mod
+
+    outputs = dict(config.get("outputs") or {})
+    patched: list[tuple[Any, str, Any]] = []
+    for mod in (settings_mod, audio_manager_mod, summary_mod, whisper_mod):
+        if hasattr(mod, "get_config"):
+            patched.append((mod, "get_config", getattr(mod, "get_config")))
+            setattr(mod, "get_config", lambda cfg=config: cfg)
+        if hasattr(mod, "output_formats"):
+            patched.append((mod, "output_formats", getattr(mod, "output_formats")))
+            setattr(mod, "output_formats", lambda out=outputs: dict(out))
     try:
-        with settings_mod.account_config(config):
-            yield
+        yield
     finally:
+        for mod, attr, original in reversed(patched):
+            setattr(mod, attr, original)
         if has_checkpoint:
             transcription_mod.CHECKPOINT_ROOT = checkpoint_root
         if has_cache_dir:
@@ -832,7 +876,7 @@ class TravelRPGWhisper(TranscritorWhisper):
                     healthy = (
                         verified.get("version") == 2
                         and verified.get("sha256") == digest
-                    ) or not find_repetition(
+                    ) or not _find_repetition(
                         [
                             {
                                 "start": row["inicio"],
@@ -922,9 +966,7 @@ class TravelRPGWhisper(TranscritorWhisper):
             temporary.replace(caminho_saida)
 
             certificate = Path(caminho_saida).with_suffix(".stt-validated.json")
-            from .runtime_config import save_json
-
-            save_json(
+            _atomic_write_json(
                 certificate,
                 {
                     "version": 2,
@@ -953,7 +995,7 @@ class TravelRPGWhisper(TranscritorWhisper):
                 ],
                 key=lambda row: row["start"],
             )
-            rows, _ = repair_point_segments(
+            rows, _ = _repair_point_segments(
                 rows, max((row["end"] for row in rows), default=0)
             )
             speaker = self.speaker_by_participant.get(
