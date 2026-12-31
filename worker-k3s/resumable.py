@@ -725,6 +725,37 @@ def prepare_session(
     duration_fn: Callable[[list[str]], float] | None = None,
 ) -> dict[str, Any]:
     """Fase 1 (prepare): processa audio, transcricao, resumo e sugestoes sem publicar."""
+    if payload.get("travelrpg") is not None:
+        import importlib.util
+
+        travelrpg_mod = sys.modules.get("podcast_automation.travelrpg")
+        if travelrpg_mod is None:
+            travelrpg_path = Path(__file__).with_name("travelrpg.py")
+            spec = importlib.util.spec_from_file_location(
+                "podcast_automation.travelrpg", travelrpg_path
+            )
+            if spec is None or spec.loader is None:
+                raise WorkerError("worker_error", "Módulo travelrpg não encontrado.")
+            travelrpg_mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = travelrpg_mod
+            spec.loader.exec_module(travelrpg_mod)
+
+        rec_id = str(payload.get("recordingId") or "").strip()
+        capture_ctx = (
+            ui_events.capture_events(_prepare_progress(rec_id, emit))
+            if hasattr(ui_events, "capture_events")
+            else contextlib.nullcontext()
+        )
+        with capture_ctx:
+            return travelrpg_mod.prepare_travelrpg_session(
+                payload,
+                emit=emit,
+                audio_factory=audio_factory,
+                whisper_factory=whisper_factory,
+                summary_factory=summary_factory,
+                duration_fn=duration_fn,
+            )
+
     recording_id = str(payload.get("recordingId") or "").strip()
     archive_raw = str(payload.get("archive") or "").strip()
     work_dir_raw = str(payload.get("workDir") or "").strip()
