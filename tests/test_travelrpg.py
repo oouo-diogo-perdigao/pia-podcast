@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 import types
 import zipfile
 from pathlib import Path
@@ -10,8 +12,32 @@ from pathlib import Path
 import pytest
 import requests
 
-from podcast_automation import server_worker, travelrpg
+from podcast_automation import server_worker
 from podcast_automation.transcritorWhisper import SegmentoFala
+
+
+def _load_worker_module(name: str):
+    path = Path(__file__).resolve().parents[1] / "worker-k3s" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"podcast_automation.{name}", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    added_stubs = []
+    for dep in ("podcast_automation.main", "podcast_automation.objectStorageManager"):
+        if dep not in sys.modules:
+            sys.modules[dep] = types.ModuleType(dep)
+            added_stubs.append(dep)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        for dep in added_stubs:
+            sys.modules.pop(dep, None)
+    return mod
+
+
+_load_worker_module("audioEditing")
+travelrpg = _load_worker_module("travelrpg")
+resumable_worker = _load_worker_module("resumable")
 
 
 def _make_travelrpg_zip(
@@ -124,11 +150,18 @@ class _FakeHttpSession:
         return _FakeHttpResponse(200)
 
 
-def test_identical_copies_of_travelrpg():
-    root = Path(__file__).resolve().parents[1]
-    copy_a = (root / "podcast_automation" / "travelrpg.py").read_bytes()
-    copy_b = (root / "worker-k3s" / "travelrpg.py").read_bytes()
-    assert copy_a == copy_b
+def test_worker_k3s_manifest_and_diagnostic_runner_include_travelrpg():
+    worker_k3s = Path(__file__).resolve().parents[1] / "worker-k3s"
+    assert '"travelrpg.py"' in (worker_k3s / "templates" / "worker.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert 'load("travelrpg")' in (worker_k3s / "diagnostic_runner.py").read_text(
+        encoding="utf-8"
+    )
+    assert "travelrpg.py" in (worker_k3s / "README.md").read_text(encoding="utf-8")
+    assert not (
+        Path(__file__).resolve().parents[1] / "podcast_automation" / "travelrpg.py"
+    ).exists()
 
 
 def test_decode_audio_duration_reads_webm_without_header(monkeypatch, tmp_path):
@@ -348,7 +381,7 @@ def test_short_session_returns_skipped(tmp_path):
         session_overrides={"minimumSessionSeconds": 30},
     )
 
-    result = server_worker.prepare_session(
+    result = resumable_worker.prepare_session(
         payload,
         duration_fn=lambda _files: 5.0,
     )
@@ -422,7 +455,7 @@ def test_invalid_zip_and_secrets_not_in_state_or_error(tmp_path):
     )
     payload["account"]["storage"] = {"secretAccessKey": "super-secret-key-999"}
 
-    result = server_worker.prepare_session(payload)
+    result = resumable_worker.prepare_session(payload)
     assert result["status"] == "failed"
     assert result["code"] == "invalid_input"
     assert "super-secret-key-999" not in result["message"]
@@ -458,24 +491,25 @@ def test_duplicate_filename_rejected(tmp_path):
             },
         ],
     )
-    result = server_worker.prepare_session(payload)
+    result = resumable_worker.prepare_session(payload)
     assert result["status"] == "failed"
     assert result["code"] == "invalid_input"
 
 
 def test_discord_prepare_still_requires_bucket_and_campaign(tmp_path):
     archive = _make_travelrpg_zip(tmp_path, {"pia_data/mestre.flac": b"x"})
-    with pytest.raises(server_worker.WorkerError) as exc_info:
-        server_worker.prepare_session(
-            {
-                "action": "prepare",
-                "recordingId": "disc-1",
-                "archive": str(archive),
-                "workDir": str(tmp_path / "work"),
-                "account": {"id": "acc-1", "config": {}, "storage": {}},
-            }
-        )
-    assert exc_info.value.code == "missing_config"
+    for worker_mod in (server_worker, resumable_worker):
+        with pytest.raises(worker_mod.WorkerError) as exc_info:
+            worker_mod.prepare_session(
+                {
+                    "action": "prepare",
+                    "recordingId": "disc-1",
+                    "archive": str(archive),
+                    "workDir": str(tmp_path / "work"),
+                    "account": {"id": "acc-1", "config": {}, "storage": {}},
+                }
+            )
+        assert exc_info.value.code == "missing_config"
 
 
 def test_state_json_written_on_failure_before_extract_and_on_put_failure(
@@ -488,7 +522,7 @@ def test_state_json_written_on_failure_before_extract_and_on_put_failure(
         work_dir_pre,
         track_files=[],
     )
-    res_pre = server_worker.prepare_session(payload_pre)
+    res_pre = resumable_worker.prepare_session(payload_pre)
     assert res_pre["status"] == "failed"
     assert res_pre["code"] == "invalid_input"
     state_pre_text = (work_dir_pre / "state.json").read_text(encoding="utf-8")
