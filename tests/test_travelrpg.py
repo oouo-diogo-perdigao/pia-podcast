@@ -88,18 +88,7 @@ def _base_payload(
         "recordingId": "job-0055-1",
         "archive": str(archive),
         "workDir": str(work_dir),
-        "account": {
-            "id": "pia-acc-1",
-            "config": {
-                "audio": {
-                    "remove_silence": True,
-                    "silence_threshold_db": -40,
-                    "minimum_silence_seconds": 1.0,
-                    "keep_silence_seconds": 0.2,
-                    "fade_seconds": 0.02,
-                }
-            },
-        },
+        "account": {"id": "pia-acc-1"},
         "travelrpg": {
             "room": {"id": "room-1", "name": "Crônicas <Eldoria>", "game": "D&D 5e"},
             "session": session_cfg,
@@ -155,9 +144,9 @@ def test_worker_k3s_manifest_and_diagnostic_runner_include_travelrpg():
     assert '"travelrpg.py"' in (worker_k3s / "templates" / "worker.yaml").read_text(
         encoding="utf-8"
     )
-    assert 'load("travelrpg")' in (worker_k3s / "diagnostic_runner.py").read_text(
-        encoding="utf-8"
-    )
+    assert 'load("travelrpg")' not in (
+        worker_k3s / "diagnostic_runner.py"
+    ).read_text(encoding="utf-8")
     assert "travelrpg.py" in (worker_k3s / "README.md").read_text(encoding="utf-8")
     assert not (
         Path(__file__).resolve().parents[1] / "podcast_automation" / "travelrpg.py"
@@ -662,3 +651,86 @@ def test_worker_k3s_resumable_dispatches_travelrpg(tmp_path):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+
+
+def test_zero_byte_upload_sends_empty_bytes_and_empty_speech_fails_cleanly(
+    monkeypatch, tmp_path
+):
+    empty_file = tmp_path / "empty.vtt"
+    empty_file.write_bytes(b"")
+    seen_data = []
+
+    class _ZeroHttp:
+        def put(self, url, data=None, headers=None, allow_redirects=False, timeout=None):
+            seen_data.append((data, dict(headers or {})))
+            return _FakeHttpResponse(200)
+
+    res_up = travelrpg.upload_artifact_streaming(
+        "https://r2.example.test/vtt?sig=1",
+        empty_file,
+        "text/vtt; charset=utf-8",
+        http_session=_ZeroHttp(),
+    )
+    assert res_up["bytes"] == 0
+    assert seen_data[0][0] == b""
+    assert seen_data[0][1]["Content-Length"] == "0"
+
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {
+            "pia_data/42-diogo.webm": b"a1",
+            "pia-session.json": json.dumps({"source": "travelrpg-voice"}),
+        },
+    )
+    work_dir = tmp_path / "work-mudo"
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-diogo.webm",
+                "offsetMs": 0,
+            }
+        ],
+    )
+
+    def fake_ffmpeg(self, args, descricao, duracao=None):
+        out_path = Path(args[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF-fake" if out_path.suffix == ".wav" else b"ID3-fake")
+
+    monkeypatch.setenv(
+        "PIA_APP_CONTEXT",
+        json.dumps({"url": "https://llm.local", "token": "tok", "model": "gemini"}),
+    )
+    monkeypatch.setattr(travelrpg.TravelRPGAudioManager, "ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(
+        "podcast_automation.audioManager.edit_pauses",
+        lambda source, duration, config, run_ffmpeg: (source, [[0.0, 20.0]]),
+    )
+
+    class _SilentSTT:
+        last_speed = 1.0
+        progress_context = {}
+
+        def transcribe(self, path, duration=None):
+            return []
+
+    monkeypatch.setattr(
+        "podcast_automation.transcritorWhisper.PiaTranscription", _SilentSTT
+    )
+    res_mudo = resumable_worker.prepare_session(
+        payload,
+        duration_fn=lambda _files: 20.0,
+    )
+    assert res_mudo == {
+        "status": "failed",
+        "recordingId": "job-0055-1",
+        "code": "worker_error",
+        "message": "Nenhuma fala foi reconhecida na gravação.",
+    }
+    assert json.loads((work_dir / "state.json").read_text(encoding="utf-8")) == res_mudo

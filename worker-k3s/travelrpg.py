@@ -31,29 +31,17 @@ from .audioEditing import edit_pauses, map_time, save_timeline
 from .audioManager import AudioManager
 from .geradorResumoSessao import GeradorResumoSessao
 def _find_repetition(rows: list[dict[str, Any]]) -> Any:
-    try:
-        from .stt_recovery import find_repetition
-    except ImportError:
-        try:
-            from stt_recovery import find_repetition
-        except ImportError:
-            return None
-    return find_repetition(rows)
+    return whisper_mod.find_repetition(rows)
 
 
 def _repair_point_segments(
     rows: list[dict[str, Any]], max_end: float
 ) -> tuple[list[dict[str, Any]], Any]:
-    try:
-        from .transcription import repair_point_segments
-    except ImportError:
-        try:
-            from transcription import repair_point_segments
-        except ImportError:
-            return rows, None
-    return repair_point_segments(rows, max_end)
+    return whisper_mod.repair_point_segments(rows, max_end)
+
+
+from . import ui_events
 from .transcritorWhisper import SegmentoFala, TranscritorWhisper
-from .ui_events import STAGES
 
 ALLOWED_AUDIO_EXTENSIONS = frozenset(
     {".webm", ".ogg", ".opus", ".wav", ".flac", ".mp3"}
@@ -155,20 +143,7 @@ def _emit_stage(
     recording_id: str,
     stage_index: int,
 ) -> None:
-    label = (
-        STAGES[stage_index]
-        if 0 <= stage_index < len(STAGES)
-        else f"Etapa {stage_index}"
-    )
-    emit(
-        {
-            "event": "stage",
-            "action": "prepare",
-            "recordingId": recording_id,
-            "stageIndex": stage_index,
-            "stage": label,
-        }
-    )
+    ui_events.stage(stage_index)
 
 
 def _default_travelrpg_config(raw_config: Any) -> dict[str, Any]:
@@ -198,10 +173,15 @@ def _default_travelrpg_config(raw_config: Any) -> dict[str, Any]:
         ),
     }
     audio = {
+        "remove_silence": True,
+        "silence_threshold_db": -40,
+        "minimum_silence_seconds": 1.5,
+        "keep_silence_seconds": 0.6,
+        "fade_seconds": 0.005,
         "compressor_threshold_db": -18,
-        "compressor_ratio": 3,
+        "compressor_ratio": 4,
         "compressor_attack_ms": 20,
-        "compressor_release_ms": 250,
+        "compressor_release_ms": 200,
         "loudness_lufs": -16,
         "loudness_range": 11,
         "true_peak_db": -1.5,
@@ -1200,17 +1180,27 @@ def upload_artifact_streaming(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            with file_path.open("rb") as fp:
+            headers = {
+                "Content-Type": content_type,
+                "Content-Length": str(total_bytes),
+            }
+            if total_bytes == 0:
                 response = requester.put(
                     url,
-                    data=fp,
-                    headers={
-                        "Content-Type": content_type,
-                        "Content-Length": str(total_bytes),
-                    },
+                    data=b"",
+                    headers=headers,
                     allow_redirects=False,
                     timeout=(15, 300),
                 )
+            else:
+                with file_path.open("rb") as fp:
+                    response = requester.put(
+                        url,
+                        data=fp,
+                        headers=headers,
+                        allow_redirects=False,
+                        timeout=(15, 300),
+                    )
             status = int(getattr(response, "status_code", 0))
             if 200 <= status < 300:
                 return {
@@ -1416,6 +1406,11 @@ def prepare_travelrpg_session(
                 _emit_stage(emit, recording_id, 4)
                 whisper.carregar_pasta(item)
                 whisper.build()
+                if not getattr(whisper, "segmentos", None):
+                    raise TravelRPGError(
+                        "worker_error",
+                        "Nenhuma fala foi reconhecida na gravação.",
+                    )
                 _emit_stage(emit, recording_id, 5)
                 srt_path = Path(whisper.gravar_srt())
                 vtt_path = Path(whisper.gravar_vtt())
@@ -1454,6 +1449,7 @@ def prepare_travelrpg_session(
             fallback_title = f"Sessão {item['season']} · Episódio {item['episode']}"
 
             _emit_stage(emit, recording_id, 6)
+            ui_events.emit("progress", state="processing")
             if summary_factory is not None:
                 gerador = summary_factory(
                     campanha=item["campanha"],
@@ -1576,4 +1572,9 @@ def prepare_travelrpg_session(
     except TravelRPGError as exc:
         return _fail(exc.code, str(exc))
     except Exception as exc:
-        return _fail("worker_error", f"{type(exc).__name__}: {exc}")
+        print(
+            f"[travelrpg] erro inesperado: {_sanitize_error(f'{type(exc).__name__}: {exc}')}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _fail("worker_error", "Erro interno ao processar a sessão.")
