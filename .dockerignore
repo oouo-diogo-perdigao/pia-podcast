@@ -4,3 +4,5 @@
 !requirements.txt
 !podcast_automation/
 !podcast_automation/*.py
+!worker-k3s/reader.css
+!worker-k3s/reader.js
