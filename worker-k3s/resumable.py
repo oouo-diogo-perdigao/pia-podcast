@@ -35,6 +35,7 @@ from . import (
     rssTranscriptionUpdate as rss_mod,
     settings as settings_mod,
     transcritorWhisper as whisper_mod,
+    travelrpg as travelrpg_mod,
     ui_events,
 )
 from .ui_events import STAGES
@@ -725,6 +726,16 @@ def prepare_session(
     duration_fn: Callable[[list[str]], float] | None = None,
 ) -> dict[str, Any]:
     """Fase 1 (prepare): processa audio, transcricao, resumo e sugestoes sem publicar."""
+    if payload.get("travelrpg") is not None:
+        return travelrpg_mod.prepare_travelrpg_session(
+            payload,
+            emit=emit,
+            audio_factory=audio_factory,
+            whisper_factory=whisper_factory,
+            summary_factory=summary_factory,
+            duration_fn=duration_fn,
+        )
+
     recording_id = str(payload.get("recordingId") or "").strip()
     archive_raw = str(payload.get("archive") or "").strip()
     work_dir_raw = str(payload.get("workDir") or "").strip()

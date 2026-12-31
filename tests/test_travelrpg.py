@@ -1,0 +1,630 @@
+"""Testes offline para o pipeline TravelRPG (demanda 0055, T1)."""
+
+from __future__ import annotations
+
+import json
+import types
+import zipfile
+from pathlib import Path
+
+import pytest
+import requests
+
+from podcast_automation import server_worker, travelrpg
+from podcast_automation.transcritorWhisper import SegmentoFala
+
+
+def _make_travelrpg_zip(
+    tmp_path: Path,
+    files: dict[str, bytes | str],
+    *,
+    name: str = "sessao-travelrpg.zip",
+) -> Path:
+    archive = tmp_path / name
+    with zipfile.ZipFile(archive, "w") as zf:
+        for member, content in files.items():
+            zf.writestr(member, content)
+    return archive
+
+
+def _base_upload_urls() -> dict[str, str]:
+    return {
+        key: f"https://r2.example.test/upload/{key}?X-Amz-Signature=secreto-{key}"
+        for key in travelrpg.ARTIFACT_ORDER
+    }
+
+
+def _base_payload(
+    archive: Path,
+    work_dir: Path,
+    *,
+    track_files: list[dict],
+    members: dict | None = None,
+    usernames: dict | None = None,
+    session_overrides: dict | None = None,
+    upload_urls: dict | None = None,
+) -> dict:
+    session_cfg = {
+        "title": "",
+        "startedAt": "2026-12-31T01:00:00Z",
+        "endedAt": "2026-12-31T02:00:00Z",
+        "durationSeconds": 3600,
+        "narrator": {"userId": "42", "nick": "Diogo"},
+        "season": 1,
+        "episode": 5,
+        "previousTitles": ["O Pacto da Névoa", "A Torre Cinzenta"],
+        "minimumSessionSeconds": 10,
+        "language": "pt-BR",
+        **(session_overrides or {}),
+    }
+    return {
+        "action": "prepare",
+        "recordingId": "job-0055-1",
+        "archive": str(archive),
+        "workDir": str(work_dir),
+        "account": {
+            "id": "pia-acc-1",
+            "config": {
+                "audio": {
+                    "remove_silence": True,
+                    "silence_threshold_db": -40,
+                    "minimum_silence_seconds": 1.0,
+                    "keep_silence_seconds": 0.2,
+                    "fade_seconds": 0.02,
+                }
+            },
+        },
+        "travelrpg": {
+            "room": {"id": "room-1", "name": "Crônicas <Eldoria>", "game": "D&D 5e"},
+            "session": session_cfg,
+            "metadata": {
+                "source": "travelrpg-voice",
+                "tracks": [t["participantId"] for t in track_files],
+                "usernames": usernames or {},
+                "members": members or {},
+                "trackFiles": track_files,
+            },
+            "uploadUrls": upload_urls if upload_urls is not None else _base_upload_urls(),
+        },
+    }
+
+
+class _FakeHttpResponse:
+    def __init__(self, status_code: int = 200):
+        self.status_code = status_code
+
+
+class _FakeHttpSession:
+    def __init__(self, statuses: dict[str, list[int | Exception]] | None = None):
+        self.calls: list[dict] = []
+        self._statuses = {k: list(v) for k, v in (statuses or {}).items()}
+
+    def put(self, url, data=None, headers=None, allow_redirects=True, timeout=None):
+        body = data.read() if hasattr(data, "read") else data
+        self.calls.append(
+            {
+                "url": url,
+                "bytes": len(body or b""),
+                "headers": dict(headers or {}),
+                "allow_redirects": allow_redirects,
+                "timeout": timeout,
+            }
+        )
+        for key, queue in self._statuses.items():
+            if f"/{key}?" in url or url.endswith(f"/{key}"):
+                if queue:
+                    outcome = queue.pop(0)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return (
+                        outcome
+                        if isinstance(outcome, _FakeHttpResponse)
+                        else _FakeHttpResponse(outcome)
+                    )
+        return _FakeHttpResponse(200)
+
+
+def test_identical_copies_of_travelrpg():
+    root = Path(__file__).resolve().parents[1]
+    copy_a = (root / "podcast_automation" / "travelrpg.py").read_bytes()
+    copy_b = (root / "worker-k3s" / "travelrpg.py").read_bytes()
+    assert copy_a == copy_b
+
+
+def test_decode_audio_duration_reads_webm_without_header(monkeypatch, tmp_path):
+    webm = tmp_path / "track.webm"
+    webm.write_bytes(b"webm-sem-duracao")
+
+    def fake_run(cmd, **_kwargs):
+        assert cmd[0] == "ffmpeg"
+        assert "-f" in cmd and "null" in cmd
+        return types.SimpleNamespace(
+            stdout="out_time_us=12500000\nprogress=end\n",
+            stderr="",
+            returncode=0,
+        )
+
+    monkeypatch.setattr(travelrpg.subprocess, "run", fake_run)
+    assert travelrpg.decode_audio_duration(webm) == pytest.approx(12.5)
+
+
+def test_two_segments_same_person_and_two_equal_names_plus_offset_and_pause_cut(
+    monkeypatch, tmp_path
+):
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {
+            "pia_data/42-ana-p1.webm": b"a1",
+            "pia_data/42-ana-p2.webm": b"a2",
+            "pia_data/77-ana.ogg": b"b1",
+            "pia-session.json": json.dumps({"source": "travelrpg-voice"}),
+        },
+    )
+    work_dir = tmp_path / "work"
+    track_files = [
+        {
+            "participantId": "42",
+            "username": "Ana",
+            "role": "narrator",
+            "character": "Ana",
+            "filename": "42-ana-p1.webm",
+            "offsetMs": 0,
+        },
+        {
+            "participantId": "42",
+            "username": "Ana",
+            "role": "narrator",
+            "character": "Ana",
+            "filename": "42-ana-p2.webm",
+            "offsetMs": 10000,
+        },
+        {
+            "participantId": "77",
+            "username": "Ana",
+            "role": "player",
+            "character": "Ana",
+            "filename": "77-ana.ogg",
+            "offsetMs": 5000,
+        },
+    ]
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=track_files,
+        session_overrides={"title": "<script>alert(1)</script> A Ponte"},
+    )
+
+    ffmpeg_calls: list[list[str]] = []
+
+    def fake_ffmpeg(self, args, descricao, duracao=None):
+        ffmpeg_calls.append(list(args))
+        out_path = Path(args[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF-fake" if out_path.suffix == ".wav" else b"ID3-fake")
+
+    # Corte de pausa entre 6.0s e 9.0s: trecho [6.5, 8.5] cai inteiro no corte!
+    def fake_edit_pauses(source, duration, config, run_ffmpeg):
+        return source, [[0.0, 6.0], [9.0, 30.0]]
+
+    monkeypatch.setenv(
+        "PIA_APP_CONTEXT",
+        json.dumps({"url": "https://llm.local", "token": "tok", "model": "gemini"}),
+    )
+    monkeypatch.setattr(travelrpg.TravelRPGAudioManager, "ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr("podcast_automation.audioManager.edit_pauses", fake_edit_pauses)
+
+    class FakePiaSTT:
+        last_speed = 1.0
+        progress_context = {}
+
+        def transcribe(self, path, duration=None):
+            name = Path(path).name
+            if name == "42-ana-p1.webm":
+                return [types.SimpleNamespace(start=1.0, end=3.0, text="Olá <b>mundo</b>")]
+            if name == "42-ana-p2.webm":
+                # offsetMs=10000 -> 11.0s..13.0s -> após corte [6,9] vira 8.0s..10.0s
+                return [types.SimpleNamespace(start=1.0, end=3.0, text="Parte dois")]
+            if name == "77-ana.ogg":
+                # offsetMs=5000 -> [1.5, 3.5] = [6.5, 8.5] (cai inteiro no corte!) e [5.0, 6.0] = [10.0, 11.0] -> [7.0, 8.0]
+                return [
+                    types.SimpleNamespace(start=1.5, end=3.5, text="No silencio"),
+                    types.SimpleNamespace(start=5.0, end=6.0, text="Outra Ana"),
+                ]
+            return []
+
+    monkeypatch.setattr(
+        "podcast_automation.transcritorWhisper.PiaTranscription", FakePiaSTT
+    )
+
+    class FakeSummary(travelrpg.TravelRPGSummaryGenerator):
+        def gerar_resumo(self):
+            assert self.carregar_nomes_sessoes_anteriores() == [
+                "O Pacto da Névoa",
+                "A Torre Cinzenta",
+            ]
+            dados = self.completar_dados(
+                {
+                    "nome_sessao": "Título Gerado",
+                    "resumo_rapido": "Resumo <rápido>.",
+                    "resumo_completo": "Parágrafo 1.\n\nParágrafo 2.",
+                }
+            )
+            self.gravar_json(dados)
+            return dados["nome_sessao"], dados["resumo_rapido"], dados["resumo_completo"]
+
+    http_session = _FakeHttpSession()
+    events: list[dict] = []
+    result = travelrpg.prepare_travelrpg_session(
+        payload,
+        emit=events.append,
+        summary_factory=FakeSummary,
+        duration_fn=lambda _files: 20.0,
+        http_session=http_session,
+    )
+
+    assert result["status"] == "completed"
+    assert result["recordingId"] == "job-0055-1"
+    # session.title preenchido prevalece sobre o gerado
+    assert result["episode"]["title"] == "<script>alert(1)</script> A Ponte"
+    assert len(result["episode"]["participants"]) == 2
+    assert {p["participantId"] for p in result["episode"]["participants"]} == {"42", "77"}
+
+    # Confere adelay na mixagem
+    mix_args = ffmpeg_calls[0]
+    filter_idx = mix_args.index("-filter_complex") + 1
+    assert "adelay=10000:all=1" in mix_args[filter_idx]
+    assert "adelay=5000:all=1" in mix_args[filter_idx]
+
+    # Confere transcriptJson v1 com offset somado antes do map_time e corte de pausa aplicado
+    tjson_files = list((work_dir / "extracted").glob("*.transcript.json"))
+    assert len(tjson_files) == 1
+    tjson = json.loads(tjson_files[0].read_text(encoding="utf-8"))
+    assert tjson["version"] == 1
+    texts = [seg["text"] for seg in tjson["segments"]]
+    assert "No silencio" not in texts
+    assert tjson["segments"] == [
+        {
+            "startMs": 1000,
+            "endMs": 3000,
+            "participantId": "42",
+            "speaker": "Ana",
+            "text": "Olá <b>mundo</b>",
+        },
+        {
+            "startMs": 7000,
+            "endMs": 8000,
+            "participantId": "77",
+            "speaker": "Ana",
+            "text": "Outra Ana",
+        },
+        {
+            "startMs": 8000,
+            "endMs": 10000,
+            "participantId": "42",
+            "speaker": "Ana",
+            "text": "Parte dois",
+        },
+    ]
+
+    # Confere HTML escapado
+    html_files = list((work_dir / "extracted").glob("*.transcript.html"))
+    html_text = html_files[0].read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+    assert "&lt;b&gt;mundo&lt;/b&gt;" in html_text
+
+    # Confere 7 PUTs com Content-Type do contrato e allow_redirects=False
+    assert len(http_session.calls) == 7
+    assert all(c["allow_redirects"] is False for c in http_session.calls)
+    for key, ct in travelrpg.ARTIFACT_CONTENT_TYPES.items():
+        assert result["artifacts"][key]["uploaded"] is True
+        assert result["artifacts"][key]["contentType"] == ct
+
+    # Confere state.json sem URLs pré-assinadas
+    state_text = (work_dir / "state.json").read_text(encoding="utf-8")
+    assert "X-Amz-Signature" not in state_text
+    assert "https://r2.example.test" not in state_text
+
+
+def test_short_session_returns_skipped(tmp_path):
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {"pia_data/42-diogo.webm": b"x"},
+    )
+    work_dir = tmp_path / "work"
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-diogo.webm",
+                "offsetMs": 0,
+            }
+        ],
+        session_overrides={"minimumSessionSeconds": 30},
+    )
+
+    result = server_worker.prepare_session(
+        payload,
+        duration_fn=lambda _files: 5.0,
+    )
+    assert result == {
+        "status": "skipped",
+        "recordingId": "job-0055-1",
+        "code": "below_minimum_duration",
+        "message": "Sessão abaixo da duração mínima configurada.",
+    }
+    assert json.loads((work_dir / "state.json").read_text(encoding="utf-8")) == result
+
+
+def test_upload_failure_retries_and_redacts_secrets(tmp_path):
+    file_path = tmp_path / "sample.txt"
+    file_path.write_text("conteudo", encoding="utf-8")
+    secret_url = "https://r2.example.test/upload/txt?X-Amz-Signature=segredo12345"
+
+    # 2 erros de rede e 1 sucesso -> passa na 3a tentativa
+    session_ok = _FakeHttpSession(
+        {
+            "txt": [
+                requests.Timeout("timeout"),
+                _FakeHttpResponse(503),
+                _FakeHttpResponse(200),
+            ]
+        }
+    )
+    res = travelrpg.upload_artifact_streaming(
+        secret_url,
+        file_path,
+        "text/plain; charset=utf-8",
+        http_session=session_ok,
+        retry_delay=0,
+    )
+    assert res["uploaded"] is True
+    assert len(session_ok.calls) == 3
+
+    # Redirecionamento bloqueado -> falha sem expor URL
+    session_redir = _FakeHttpSession({"txt": [_FakeHttpResponse(302)]})
+    with pytest.raises(travelrpg.TravelRPGError) as exc_info:
+        travelrpg.upload_artifact_streaming(
+            secret_url,
+            file_path,
+            "text/plain; charset=utf-8",
+            http_session=session_redir,
+            retry_delay=0,
+        )
+    assert exc_info.value.code == "upload_failed"
+    assert "segredo12345" not in str(exc_info.value)
+
+
+def test_invalid_zip_and_secrets_not_in_state_or_error(tmp_path):
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {"pia_data/42-diogo.webm": b"x"},
+    )
+    work_dir = tmp_path / "work"
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "nao-existe.webm",
+                "offsetMs": 0,
+            }
+        ],
+    )
+    payload["account"]["storage"] = {"secretAccessKey": "super-secret-key-999"}
+
+    result = server_worker.prepare_session(payload)
+    assert result["status"] == "failed"
+    assert result["code"] == "invalid_input"
+    assert "super-secret-key-999" not in result["message"]
+    assert "X-Amz-Signature" not in result["message"]
+
+    state_text = (work_dir / "state.json").read_text(encoding="utf-8")
+    assert "super-secret-key-999" not in state_text
+    assert "X-Amz-Signature" not in state_text
+
+
+def test_duplicate_filename_rejected(tmp_path):
+    archive = _make_travelrpg_zip(tmp_path, {"pia_data/42-a.webm": b"x"})
+    work_dir = tmp_path / "work"
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-a.webm",
+                "offsetMs": 0,
+            },
+            {
+                "participantId": "77",
+                "username": "Ana",
+                "role": "player",
+                "character": "Lyra",
+                "filename": "42-a.webm",
+                "offsetMs": 1000,
+            },
+        ],
+    )
+    result = server_worker.prepare_session(payload)
+    assert result["status"] == "failed"
+    assert result["code"] == "invalid_input"
+
+
+def test_discord_prepare_still_requires_bucket_and_campaign(tmp_path):
+    archive = _make_travelrpg_zip(tmp_path, {"pia_data/mestre.flac": b"x"})
+    with pytest.raises(server_worker.WorkerError) as exc_info:
+        server_worker.prepare_session(
+            {
+                "action": "prepare",
+                "recordingId": "disc-1",
+                "archive": str(archive),
+                "workDir": str(tmp_path / "work"),
+                "account": {"id": "acc-1", "config": {}, "storage": {}},
+            }
+        )
+    assert exc_info.value.code == "missing_config"
+
+
+def test_state_json_written_on_failure_before_extract_and_on_put_failure(
+    monkeypatch, tmp_path
+):
+    # 1) Falha antes de extrair o ZIP (archive inexistente)
+    work_dir_pre = tmp_path / "work-pre"
+    payload_pre = _base_payload(
+        tmp_path / "nao-existe.zip",
+        work_dir_pre,
+        track_files=[],
+    )
+    res_pre = server_worker.prepare_session(payload_pre)
+    assert res_pre["status"] == "failed"
+    assert res_pre["code"] == "invalid_input"
+    state_pre_text = (work_dir_pre / "state.json").read_text(encoding="utf-8")
+    state_pre = json.loads(state_pre_text)
+    assert state_pre["status"] == "failed"
+    assert state_pre["code"] == "invalid_input"
+    assert "X-Amz-Signature" not in state_pre_text
+
+    # 2) Falha de PUT grava state.json com code=upload_failed e sem URLs
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {
+            "pia_data/42-diogo.webm": b"a1",
+            "pia-session.json": json.dumps({"source": "travelrpg-voice"}),
+        },
+    )
+    work_dir_put = tmp_path / "work-put"
+    payload_put = _base_payload(
+        archive,
+        work_dir_put,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-diogo.webm",
+                "offsetMs": 0,
+            }
+        ],
+    )
+
+    def fake_ffmpeg(self, args, descricao, duracao=None):
+        out_path = Path(args[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF-fake" if out_path.suffix == ".wav" else b"ID3-fake")
+
+    monkeypatch.setenv(
+        "PIA_APP_CONTEXT",
+        json.dumps({"url": "https://llm.local", "token": "tok", "model": "gemini"}),
+    )
+    monkeypatch.setattr(travelrpg.TravelRPGAudioManager, "ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(
+        "podcast_automation.audioManager.edit_pauses",
+        lambda source, duration, config, run_ffmpeg: (source, [[0.0, 20.0]]),
+    )
+
+    class FakePiaSTT:
+        last_speed = 1.0
+        progress_context = {}
+
+        def transcribe(self, path, duration=None):
+            return [types.SimpleNamespace(start=0.5, end=2.0, text="Teste PUT")]
+
+    monkeypatch.setattr(
+        "podcast_automation.transcritorWhisper.PiaTranscription", FakePiaSTT
+    )
+
+    class FakeSummary(travelrpg.TravelRPGSummaryGenerator):
+        def gerar_resumo(self):
+            dados = self.completar_dados(
+                {
+                    "nome_sessao": "Título",
+                    "resumo_rapido": "Rápido.",
+                    "resumo_completo": "Completo.",
+                }
+            )
+            self.gravar_json(dados)
+            return dados["nome_sessao"], dados["resumo_rapido"], dados["resumo_completo"]
+
+    res_put = travelrpg.prepare_travelrpg_session(
+        payload_put,
+        summary_factory=FakeSummary,
+        duration_fn=lambda _files: 15.0,
+        http_session=_FakeHttpSession({"mp3": [_FakeHttpResponse(403)]}),
+    )
+    assert res_put["status"] == "failed"
+    assert res_put["code"] == "upload_failed"
+    state_put_text = (work_dir_put / "state.json").read_text(encoding="utf-8")
+    state_put = json.loads(state_put_text)
+    assert state_put["status"] == "failed"
+    assert state_put["code"] == "upload_failed"
+    assert "X-Amz-Signature" not in state_put_text
+    assert "https://r2.example.test" not in state_put_text
+
+
+def test_worker_k3s_resumable_dispatches_travelrpg(tmp_path):
+    import importlib.util
+    import sys
+
+    worker_k3s_dir = Path(__file__).resolve().parents[1] / "worker-k3s"
+    runner_spec = importlib.util.spec_from_file_location(
+        "test_k3s_diagnostic_runner", worker_k3s_dir / "diagnostic_runner.py"
+    )
+    assert runner_spec and runner_spec.loader
+
+    saved_modules = {
+        name: sys.modules.get(name)
+        for name in (
+            "podcast_automation.audioEditing",
+            "podcast_automation.travelrpg",
+            "podcast_automation.resumable",
+            "podcast_automation.main",
+            "podcast_automation.objectStorageManager",
+            "report",
+        )
+    }
+    sys.path.insert(0, str(worker_k3s_dir))
+    try:
+        sys.modules.setdefault("podcast_automation.main", types.ModuleType("podcast_automation.main"))
+        sys.modules.setdefault(
+            "podcast_automation.objectStorageManager",
+            types.ModuleType("podcast_automation.objectStorageManager"),
+        )
+        runner_mod = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner_mod)
+        resumable_mod = runner_mod.server_worker
+
+        work_dir = tmp_path / "k3s-work"
+        res = resumable_mod.prepare_session(
+            _base_payload(
+                tmp_path / "ausente.zip",
+                work_dir,
+                track_files=[],
+            )
+        )
+        assert res["status"] == "failed"
+        assert res["code"] == "invalid_input"
+        assert (
+            json.loads((work_dir / "state.json").read_text(encoding="utf-8"))["code"]
+            == "invalid_input"
+        )
+    finally:
+        sys.path.remove(str(worker_k3s_dir))
+        for name, mod in saved_modules.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod

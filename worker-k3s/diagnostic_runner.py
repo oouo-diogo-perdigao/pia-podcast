@@ -10,6 +10,7 @@ def load(name):
     return module
 
 load("audioEditing")  # Before resumable, which imports audioManager.
+load("travelrpg")
 server_worker = load("resumable")
 import report
 
