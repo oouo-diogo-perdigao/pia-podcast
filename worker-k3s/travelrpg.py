@@ -292,13 +292,29 @@ def _safe_extract_zip(archive: Path, destination: Path) -> Path:
     return destination
 
 
-def _validate_upload_urls(upload_urls: Any) -> dict[str, str]:
+def _validate_upload_urls(
+    upload_urls: Any, *, expected_keys: tuple[str, ...] = ARTIFACT_ORDER
+) -> dict[str, str]:
     if not isinstance(upload_urls, dict):
         raise TravelRPGError(
             "invalid_input", "Informe uploadUrls válido para os artefatos TravelRPG."
         )
+    expected_set = set(expected_keys)
+    provided_set = set(upload_urls.keys())
+    if provided_set != expected_set:
+        missing = sorted(expected_set - provided_set)
+        extra = sorted(provided_set - expected_set)
+        if missing:
+            raise TravelRPGError(
+                "invalid_input",
+                f"URL de upload ausente para o artefato: {missing[0]}.",
+            )
+        raise TravelRPGError(
+            "invalid_input",
+            f"Chave inesperada em uploadUrls: {extra[0]}.",
+        )
     validated: dict[str, str] = {}
-    for key in ARTIFACT_ORDER:
+    for key in expected_keys:
         raw_url = upload_urls.get(key)
         if not isinstance(raw_url, str) or not raw_url.strip():
             raise TravelRPGError(
@@ -1303,7 +1319,21 @@ def prepare_travelrpg_session(
                 f"Arquivo da gravação não encontrado: {archive.name}",
             )
 
-        upload_urls = _validate_upload_urls(travelrpg.get("uploadUrls"))
+        raw_transcribe = travelrpg.get("transcribe")
+        if raw_transcribe is None:
+            transcribe = True
+        elif isinstance(raw_transcribe, bool):
+            transcribe = raw_transcribe
+        else:
+            raise TravelRPGError(
+                "invalid_input",
+                "Campo travelrpg.transcribe deve ser booleano.",
+            )
+
+        expected_artifacts = ARTIFACT_ORDER if transcribe else ("mp3",)
+        upload_urls = _validate_upload_urls(
+            travelrpg.get("uploadUrls"), expected_keys=expected_artifacts
+        )
         work_dir = Path(work_dir_raw)
         work_dir.mkdir(parents=True, exist_ok=True)
         state_path = work_dir / "state.json"
@@ -1395,132 +1425,158 @@ def prepare_travelrpg_session(
                 "rss_key": None,
             }
 
-            if whisper_factory is not None:
-                whisper = whisper_factory(config["nomes_reais"], config["campaign_details"])
-            else:
-                whisper = TravelRPGWhisper(
-                    config["nomes_reais"], config["campaign_details"]
-                )
-
-            try:
-                _emit_stage(emit, recording_id, 4)
-                whisper.carregar_pasta(item)
-                whisper.build()
-                if not getattr(whisper, "segmentos", None):
-                    raise TravelRPGError(
-                        "worker_error",
-                        "Nenhuma fala foi reconhecida na gravação.",
-                    )
-                _emit_stage(emit, recording_id, 5)
-                srt_path = Path(whisper.gravar_srt())
-                vtt_path = Path(whisper.gravar_vtt())
-                roteiro_path = Path(whisper.gravar_roteiro())
-            finally:
-                if hasattr(whisper, "descarregar_modelo"):
-                    whisper.descarregar_modelo()
-
-            transcript_segments = getattr(whisper, "transcript_segments", None)
-            if transcript_segments is None:
-                transcript_segments = [
-                    {
-                        "startMs": int(round(float(seg.inicio) * 1000)),
-                        "endMs": int(round(float(seg.fim) * 1000)),
-                        "participantId": str(seg.autor),
-                        "speaker": str(seg.autor),
-                        "text": str(seg.texto),
-                    }
-                    for seg in (getattr(whisper, "segmentos", None) or [])
-                    if float(seg.fim) > float(seg.inicio)
-                    and str(seg.texto or "").strip()
-                ]
-
-            transcript_json_path = audio_path.with_suffix(".transcript.json")
-            _atomic_write_json(
-                transcript_json_path,
-                {"version": 1, "segments": transcript_segments},
-            )
-
-            previous_titles = [
-                str(t).strip()
-                for t in (session_cfg.get("previousTitles") or [])
-                if str(t).strip()
-            ]
             initial_title = str(session_cfg.get("title") or "").strip()
-            fallback_title = f"Sessão {item['season']} · Episódio {item['episode']}"
-
-            _emit_stage(emit, recording_id, 6)
-            ui_events.emit("progress", state="processing")
-            if summary_factory is not None:
-                gerador = summary_factory(
-                    campanha=item["campanha"],
-                    narrador=item["narrador"],
-                    personagens=item["personagens"],
-                    jogadores=item["jogadores"],
-                    ouvintes=item["ouvintes"],
-                    roteiro_path=str(roteiro_path),
-                    previous_titles=previous_titles,
-                )
-            else:
-                gerador = TravelRPGSummaryGenerator(
-                    campanha=item["campanha"],
-                    narrador=item["narrador"],
-                    personagens=item["personagens"],
-                    jogadores=item["jogadores"],
-                    ouvintes=item["ouvintes"],
-                    roteiro_path=str(roteiro_path),
-                    previous_titles=previous_titles,
-                )
-
-            generated_title, quick_summary, full_summary = gerador.gerar_resumo()
-            final_title = initial_title or str(generated_title or "").strip() or fallback_title
-            item["resumo_rapido"] = quick_summary
-            item["resumo_completo"] = full_summary
-            item["nome_sessao"] = final_title
-            gerador.incluir_resumo_no_roteiro(item)
-
-            resumo_json_path = Path(gerador.resumo_json_path)
-            if resumo_json_path.is_file():
-                try:
-                    resumo_data = json.loads(
-                        resumo_json_path.read_text(encoding="utf-8")
-                    )
-                    if isinstance(resumo_data, dict):
-                        resumo_data["nome_sessao"] = final_title
-                        _atomic_write_json(resumo_json_path, resumo_data)
-                except Exception:
-                    pass
-
-            _update_mp3_title(audio_path, final_title)
-
-            raw_suggestions: list[str] = []
-            extra_suggestions = getattr(gerador, "sugestoes_titulo", None)
-            if isinstance(extra_suggestions, list):
-                raw_suggestions.extend(str(s) for s in extra_suggestions)
-            if generated_title:
-                raw_suggestions.insert(0, str(generated_title))
-            suggestion_count = max(1, int(payload.get("suggestionCount") or 3))
-            suggestions = _normalize_suggestions(
-                raw_suggestions,
-                initial_title=initial_title,
-                limit=suggestion_count,
-                fallback_title=fallback_title,
-            )
-
             participants_list = list(track_bundle["participants_by_id"].values())
-            transcript_html_path = audio_path.with_suffix(".transcript.html")
-            transcript_html_path.write_text(
-                render_transcript_html(
-                    title=final_title,
-                    campaign=item["campanha"],
-                    season=item["season"],
-                    episode=item["episode"],
-                    participants=participants_list,
-                    summary_quick=quick_summary,
-                    summary_full=full_summary,
-                    segments=transcript_segments,
-                ),
-                encoding="utf-8",
-            )
+
+            if transcribe:
+                if whisper_factory is not None:
+                    whisper = whisper_factory(
+                        config["nomes_reais"], config["campaign_details"]
+                    )
+                else:
+                    whisper = TravelRPGWhisper(
+                        config["nomes_reais"], config["campaign_details"]
+                    )
+
+                try:
+                    _emit_stage(emit, recording_id, 4)
+                    whisper.carregar_pasta(item)
+                    whisper.build()
+                    if not getattr(whisper, "segmentos", None):
+                        raise TravelRPGError(
+                            "worker_error",
+                            "Nenhuma fala foi reconhecida na gravação.",
+                        )
+                    _emit_stage(emit, recording_id, 5)
+                    srt_path = Path(whisper.gravar_srt())
+                    vtt_path = Path(whisper.gravar_vtt())
+                    roteiro_path = Path(whisper.gravar_roteiro())
+                finally:
+                    if hasattr(whisper, "descarregar_modelo"):
+                        whisper.descarregar_modelo()
+
+                transcript_segments = getattr(whisper, "transcript_segments", None)
+                if transcript_segments is None:
+                    transcript_segments = [
+                        {
+                            "startMs": int(round(float(seg.inicio) * 1000)),
+                            "endMs": int(round(float(seg.fim) * 1000)),
+                            "participantId": str(seg.autor),
+                            "speaker": str(seg.autor),
+                            "text": str(seg.texto),
+                        }
+                        for seg in (getattr(whisper, "segmentos", None) or [])
+                        if float(seg.fim) > float(seg.inicio)
+                        and str(seg.texto or "").strip()
+                    ]
+
+                transcript_json_path = audio_path.with_suffix(".transcript.json")
+                _atomic_write_json(
+                    transcript_json_path,
+                    {"version": 1, "segments": transcript_segments},
+                )
+
+                previous_titles = [
+                    str(t).strip()
+                    for t in (session_cfg.get("previousTitles") or [])
+                    if str(t).strip()
+                ]
+                fallback_title = f"Sessão {item['season']} · Episódio {item['episode']}"
+
+                _emit_stage(emit, recording_id, 6)
+                ui_events.emit("progress", state="processing")
+                if summary_factory is not None:
+                    gerador = summary_factory(
+                        campanha=item["campanha"],
+                        narrador=item["narrador"],
+                        personagens=item["personagens"],
+                        jogadores=item["jogadores"],
+                        ouvintes=item["ouvintes"],
+                        roteiro_path=str(roteiro_path),
+                        previous_titles=previous_titles,
+                    )
+                else:
+                    gerador = TravelRPGSummaryGenerator(
+                        campanha=item["campanha"],
+                        narrador=item["narrador"],
+                        personagens=item["personagens"],
+                        jogadores=item["jogadores"],
+                        ouvintes=item["ouvintes"],
+                        roteiro_path=str(roteiro_path),
+                        previous_titles=previous_titles,
+                    )
+
+                generated_title, quick_summary, full_summary = gerador.gerar_resumo()
+                final_title = (
+                    initial_title
+                    or str(generated_title or "").strip()
+                    or fallback_title
+                )
+                item["resumo_rapido"] = quick_summary
+                item["resumo_completo"] = full_summary
+                item["nome_sessao"] = final_title
+                gerador.incluir_resumo_no_roteiro(item)
+
+                resumo_json_path = Path(gerador.resumo_json_path)
+                if resumo_json_path.is_file():
+                    try:
+                        resumo_data = json.loads(
+                            resumo_json_path.read_text(encoding="utf-8")
+                        )
+                        if isinstance(resumo_data, dict):
+                            resumo_data["nome_sessao"] = final_title
+                            _atomic_write_json(resumo_json_path, resumo_data)
+                    except Exception:
+                        pass
+
+                _update_mp3_title(audio_path, final_title)
+
+                raw_suggestions: list[str] = []
+                extra_suggestions = getattr(gerador, "sugestoes_titulo", None)
+                if isinstance(extra_suggestions, list):
+                    raw_suggestions.extend(str(s) for s in extra_suggestions)
+                if generated_title:
+                    raw_suggestions.insert(0, str(generated_title))
+                suggestion_count = max(1, int(payload.get("suggestionCount") or 3))
+                suggestions = _normalize_suggestions(
+                    raw_suggestions,
+                    initial_title=initial_title,
+                    limit=suggestion_count,
+                    fallback_title=fallback_title,
+                )
+
+                transcript_html_path = audio_path.with_suffix(".transcript.html")
+                transcript_html_path.write_text(
+                    render_transcript_html(
+                        title=final_title,
+                        campaign=item["campanha"],
+                        season=item["season"],
+                        episode=item["episode"],
+                        participants=participants_list,
+                        summary_quick=quick_summary,
+                        summary_full=full_summary,
+                        segments=transcript_segments,
+                    ),
+                    encoding="utf-8",
+                )
+
+                artifact_paths = {
+                    "mp3": audio_path,
+                    "vtt": vtt_path,
+                    "srt": srt_path,
+                    "txt": roteiro_path,
+                    "resumoJson": resumo_json_path,
+                    "transcriptJson": transcript_json_path,
+                    "transcriptHtml": transcript_html_path,
+                }
+            else:
+                final_title = initial_title
+                if final_title:
+                    _update_mp3_title(audio_path, final_title)
+                quick_summary = ""
+                full_summary = ""
+                suggestions = []
+                artifact_paths = {"mp3": audio_path}
 
             final_duration = (
                 float(duration_fn([str(audio_path)]))
@@ -1530,19 +1586,9 @@ def prepare_travelrpg_session(
             if final_duration <= 0 and duracao > 0:
                 final_duration = duracao
 
-            artifact_paths = {
-                "mp3": audio_path,
-                "vtt": vtt_path,
-                "srt": srt_path,
-                "txt": roteiro_path,
-                "resumoJson": resumo_json_path,
-                "transcriptJson": transcript_json_path,
-                "transcriptHtml": transcript_html_path,
-            }
-
             _emit_stage(emit, recording_id, 8)
             artifacts_result: dict[str, dict[str, Any]] = {}
-            for key in ARTIFACT_ORDER:
+            for key in expected_artifacts:
                 artifacts_result[key] = upload_artifact_streaming(
                     upload_urls[key],
                     artifact_paths[key],

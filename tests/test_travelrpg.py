@@ -815,3 +815,120 @@ def test_service_expect_100_continue_writes_http_11_and_then_200(
         httpd.server_close()
         if saved_keys is not None:
             sys.modules["service"] = saved_keys
+
+
+def test_transcribe_false_uploads_only_mp3_and_skips_whisper_and_llm(
+    monkeypatch, tmp_path
+):
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {
+            "pia_data/42-diogo.webm": b"a1",
+            "pia-session.json": json.dumps({"source": "travelrpg-voice"}),
+        },
+    )
+    work_dir = tmp_path / "work-plus"
+    payload = _base_payload(
+        archive,
+        work_dir,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-diogo.webm",
+                "offsetMs": 0,
+            }
+        ],
+        upload_urls={
+            "mp3": "https://r2.example.test/upload/mp3?X-Amz-Signature=sec-mp3"
+        },
+    )
+    payload["travelrpg"]["transcribe"] = False
+
+    def fake_ffmpeg(self, args, descricao, duracao=None):
+        out_path = Path(args[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF-fake" if out_path.suffix == ".wav" else b"ID3-mp3")
+
+    monkeypatch.setattr(travelrpg.TravelRPGAudioManager, "ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(
+        "podcast_automation.audioManager.edit_pauses",
+        lambda source, duration, config, run_ffmpeg: (source, [[0.0, 20.0]]),
+    )
+    seen_stages: list[int] = []
+    monkeypatch.setattr(travelrpg.ui_events, "stage", lambda idx: seen_stages.append(idx))
+
+    def fail_factory(*_a, **_kw):
+        raise AssertionError("Whisper/LLM não devem ser chamados com transcribe=false")
+
+    http_session = _FakeHttpSession()
+    result = travelrpg.prepare_travelrpg_session(
+        payload,
+        http_session=http_session,
+        whisper_factory=fail_factory,
+        summary_factory=fail_factory,
+        duration_fn=lambda _files: 20.0,
+    )
+    assert result["status"] == "completed"
+    assert seen_stages == [1, 2, 3, 8]
+    assert list(result["artifacts"].keys()) == ["mp3"]
+    assert len(http_session.calls) == 1
+    assert result["episode"]["title"] == ""
+    assert result["episode"]["summaryQuick"] == ""
+    assert result["episode"]["summaryFull"] == ""
+    assert result["episode"]["suggestions"] == []
+    assert result["episode"]["durationSeconds"] == 20
+    assert json.loads((work_dir / "state.json").read_text(encoding="utf-8")) == result
+
+
+def test_transcribe_validation_and_incompatible_upload_urls(tmp_path):
+    archive = _make_travelrpg_zip(
+        tmp_path,
+        {"pia_data/42-diogo.webm": b"a1"},
+    )
+    track = [
+        {
+            "participantId": "42",
+            "username": "Diogo",
+            "role": "narrator",
+            "character": "Mestre",
+            "filename": "42-diogo.webm",
+            "offsetMs": 0,
+        }
+    ]
+
+    # 1) transcribe não booleano -> invalid_input
+    for bad_value in ("false", 1, 0, []):
+        p = _base_payload(archive, tmp_path / f"w-bad-{type(bad_value).__name__}", track_files=track)
+        p["travelrpg"]["transcribe"] = bad_value
+        res = resumable_worker.prepare_session(p)
+        assert res["status"] == "failed" and res["code"] == "invalid_input"
+
+    # 2) transcribe=false com 7 URLs (chave extra) -> invalid_input
+    p_extra = _base_payload(archive, tmp_path / "w-extra", track_files=track)
+    p_extra["travelrpg"]["transcribe"] = False
+    res_extra = resumable_worker.prepare_session(p_extra)
+    assert res_extra["status"] == "failed" and res_extra["code"] == "invalid_input"
+
+    # 3) transcribe=false sem mp3 -> invalid_input
+    p_no_mp3 = _base_payload(
+        archive,
+        tmp_path / "w-nomp3",
+        track_files=track,
+        upload_urls={"vtt": "https://r2.example.test/vtt"},
+    )
+    p_no_mp3["travelrpg"]["transcribe"] = False
+    res_no_mp3 = resumable_worker.prepare_session(p_no_mp3)
+    assert res_no_mp3["status"] == "failed" and res_no_mp3["code"] == "invalid_input"
+
+    # 4) transcribe ausente (= true) só com mp3 -> invalid_input
+    p_only_mp3 = _base_payload(
+        archive,
+        tmp_path / "w-onlymp3",
+        track_files=track,
+        upload_urls={"mp3": "https://r2.example.test/mp3"},
+    )
+    res_only_mp3 = resumable_worker.prepare_session(p_only_mp3)
+    assert res_only_mp3["status"] == "failed" and res_only_mp3["code"] == "invalid_input"
