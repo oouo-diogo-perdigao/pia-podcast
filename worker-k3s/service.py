@@ -197,8 +197,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if self.headers.get("Expect") == "100-continue":
-                self.send_response_only(100)
-                self.end_headers()
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                self.wfile.flush()
             try:
                 payload, state = ingest(self.rfile, int(self.headers["Content-Length"]))
             except (ValueError, KeyError, OSError, TypeError) as exc:

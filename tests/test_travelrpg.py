@@ -734,3 +734,84 @@ def test_zero_byte_upload_sends_empty_bytes_and_empty_speech_fails_cleanly(
         "message": "Nenhuma fala foi reconhecida na gravação.",
     }
     assert json.loads((work_dir / "state.json").read_text(encoding="utf-8")) == res_mudo
+
+
+def test_service_expect_100_continue_writes_http_11_and_then_200(
+    monkeypatch, tmp_path
+):
+    import http.server
+    import socket
+    import threading
+
+    service_path = Path(__file__).resolve().parents[1] / "worker-k3s" / "service.py"
+    spec = importlib.util.spec_from_file_location("test_k3s_service_mod", service_path)
+    assert spec and spec.loader
+
+    fake_keys = tmp_path / "keys"
+    fake_keys.mkdir()
+    (fake_keys / "token").write_text("tok-100", encoding="utf-8")
+
+    class _FakeServer:
+        token = ""
+        busy = False
+        lock = threading.Lock()
+
+    saved_keys = sys.modules.get("service")
+    service_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setenv("PODCAST_KEYS_DIR", str(fake_keys))
+    # service.py lê KEYS = Path("/run/podcast") no import; fazemos patch após carregar se necessário
+    # Como /run/podcast/token pode não existir, testamos o Handler diretamente com _FakeServer
+    source = service_path.read_text(encoding="utf-8")
+    ns: dict = {}
+    # Executa apenas até a definição da classe Handler sem rodar o bloco de inicialização do token
+    head = source.split("server = ThreadingHTTPServer", 1)[0]
+    exec(compile(head, str(service_path), "exec"), ns)
+    ns["server"] = _FakeServer()
+    ns["server"].token = "tok-100"
+    ns["ingest"] = lambda rfile, length: (
+        json.loads(rfile.read(length).decode("utf-8")),
+        tmp_path,
+    )
+    ns["execute"] = lambda payload, state, send: send({"event": "done", "ok": True})
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ns["Handler"])
+    httpd.token = "tok-100"
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        body = json.dumps({"action": "prepare", "recordingId": "r-100"}).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            req_headers = (
+                f"POST /job HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Authorization: Bearer tok-100\r\n"
+                f"Expect: 100-continue\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            sock.sendall(req_headers)
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                assert chunk
+                buf += chunk
+            first_head, rest = buf.split(b"\r\n\r\n", 1)
+            assert first_head == b"HTTP/1.1 100 Continue"
+
+            sock.sendall(body)
+            chunks = [rest]
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            final_resp = b"".join(chunks).decode("utf-8")
+            assert final_resp.startswith("HTTP/1.0 200 OK\r\n")
+            assert '{"event": "done", "ok": true}' in final_resp
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        if saved_keys is not None:
+            sys.modules["service"] = saved_keys
