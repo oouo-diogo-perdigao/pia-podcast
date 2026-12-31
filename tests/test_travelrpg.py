@@ -882,6 +882,38 @@ def test_transcribe_false_uploads_only_mp3_and_skips_whisper_and_llm(
     assert result["episode"]["durationSeconds"] == 20
     assert json.loads((work_dir / "state.json").read_text(encoding="utf-8")) == result
 
+    # Título preenchido preservado em episode.title com transcribe=false
+    work_dir_titled = tmp_path / "work-plus-titled"
+    payload_titled = _base_payload(
+        archive,
+        work_dir_titled,
+        track_files=[
+            {
+                "participantId": "42",
+                "username": "Diogo",
+                "role": "narrator",
+                "character": "Mestre",
+                "filename": "42-diogo.webm",
+                "offsetMs": 0,
+            }
+        ],
+        session_overrides={"title": "Sessão Épica"},
+        upload_urls={
+            "mp3": "https://r2.example.test/upload/mp3?X-Amz-Signature=sec-mp3"
+        },
+    )
+    payload_titled["travelrpg"]["transcribe"] = False
+    res_titled = travelrpg.prepare_travelrpg_session(
+        payload_titled,
+        http_session=_FakeHttpSession(),
+        whisper_factory=fail_factory,
+        summary_factory=fail_factory,
+        duration_fn=lambda _files: 20.0,
+    )
+    assert res_titled["status"] == "completed"
+    assert res_titled["episode"]["title"] == "Sessão Épica"
+    assert list(res_titled["artifacts"].keys()) == ["mp3"]
+
 
 def test_transcribe_validation_and_incompatible_upload_urls(tmp_path):
     archive = _make_travelrpg_zip(
